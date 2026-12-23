@@ -37,7 +37,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(HERE, "..");
 
 /** The trees that must contain no server-side signing path. */
-export const SCANNED_DIRS = ["apps/api/src", "packages/offramp/src"];
+export const SCANNED_DIRS = ["apps/api/src", "packages/offramp/src", "packages/stellar/src", "packages/soroban/src"];
 
 /**
  * What counts as "this process holds a key and signs with it".
@@ -48,6 +48,16 @@ export const SCANNED_DIRS = ["apps/api/src", "packages/offramp/src"];
  * verified (`challenge.ts`).
  */
 export const FORBIDDEN = [
+  {
+    id: "authorizeEntry(",
+    re: /authorizeEntry\s*\(/,
+    why: "signs a Soroban auth entry with a key this process holds",
+  },
+  {
+    id: "signAuthEntries(",
+    re: /signAuthEntries\s*\(/,
+    why: "signs Soroban auth entries from this process",
+  },
   {
     id: ".sign(",
     re: /\.sign\s*\(/,

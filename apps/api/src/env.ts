@@ -1,3 +1,4 @@
+import { StrKey } from "@stellar/stellar-sdk";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -231,6 +232,22 @@ function resolveHomeDomain(): string {
   return `localhost:${num("API_PORT", 8787)}`;
 }
 
+/** A typo must not silently mean off on one deployment and on in another (4.85). */
+export function parseProtectedPaymentsEnabled(raw: string | undefined): boolean {
+  if (raw === undefined || raw === "" || raw === "0" || raw === "false") return false;
+  if (raw === "1" || raw === "true") return true;
+  throw new Error(`PROTECTED_PAYMENTS_ENABLED must be "true", "1", "false" or "0", got "${raw}"`);
+}
+
+/** Checked only when the flag is on, so a half-configured deployment still boots with it off. */
+export function parseProtectContractId(raw: string | undefined, enabled: boolean): string | undefined {
+  const value = raw?.trim() || undefined;
+  if (enabled && (!value || !StrKey.isValidContract(value))) {
+    throw new Error("PROTECT_CONTRACT_ID must be a contract address (C...) when PROTECTED_PAYMENTS_ENABLED is on");
+  }
+  return value;
+}
+
 export const env = {
   network,
   // JSON-line log verbosity. trace|debug|info|warn|error|fatal, default "info".
@@ -242,6 +259,12 @@ export const env = {
   // Consecutive Horizon failures (after retries) before /health reports
   // degraded and (if HORIZON_URL_FALLBACK is set) the watcher switches to it.
   horizonDegradedThreshold: num("HORIZON_DEGRADED_THRESHOLD", 3),
+  // Ledger the contract was deployed in (printed by the deploy script, 9.23).
+  // When unset the watcher starts at RPC's oldestLedger; when set it clamps to
+  // that but never before RPC's retention window (see initialStartLedger).
+  protectStartLedger: process.env.PROTECT_START_LEDGER?.trim()
+    ? num("PROTECT_START_LEDGER", 0)
+    : undefined,
   usdcIssuer:
     network === "public"
       ? req("USDC_ISSUER_PUBLIC")
@@ -272,6 +295,7 @@ export const env = {
   // Tighter buckets for expensive routes (link creation, cash-out).
   rateLimitStrictWindowMs: num("RATE_LIMIT_STRICT_WINDOW_MS", 60000),
   rateLimitStrictMax: num("RATE_LIMIT_STRICT_MAX", 20),
+  protectPrepareMaxPerLink: num("PROTECT_PREPARE_MAX_PER_LINK", 30),
   // Number of trusted reverse-proxy hops in front of this instance. Determines
   // which x-forwarded-for entry (from the right) is treated as the real client IP.
   // Default 1 in production (Render's own edge proxy), 0 locally where nothing
@@ -410,6 +434,20 @@ export const env = {
   // Invoices capability flag (issue 8.31). Defaults to false on public, true
   // on testnet / local dev. Set explicitly via INVOICES_ENABLED="true"|"false".
   invoicesEnabled,
+  // Protected payments (issues 4.85 / 8.39). Off unless explicitly switched
+  // on: "1" or "true". /ready reports the protect watcher's lag only when
+  // this is on; the fields never change readiness `ok`.
+  // The quay-protect contract the event watcher follows, how often it polls,
+  // and the Soroban RPC it reads from (testnet has a public default).
+  protectContractId: parseProtectContractId(
+    process.env.PROTECT_CONTRACT_ID,
+    parseProtectedPaymentsEnabled(process.env.PROTECTED_PAYMENTS_ENABLED),
+  ),
+  protectPollMs: num("PROTECT_POLL_MS", 6000),
+  // How long before a held order's accept deadline the seller is warned (4.92).
+  protectAcceptWarningSecs: num("PROTECT_ACCEPT_WARNING_SECS", 21_600),
+  sorobanRpcUrl: process.env.SOROBAN_RPC_URL?.trim() || undefined,
+  protectedPaymentsEnabled: parseProtectedPaymentsEnabled(process.env.PROTECTED_PAYMENTS_ENABLED),
   // Which assets a buyer may pay a link with through a path payment (issue
   // 4.64): a comma-separated allowlist such as "native,EURC:GDHU...". Unset
   // means native (XLM) alone, so no asset is offered that nobody chose to

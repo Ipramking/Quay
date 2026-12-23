@@ -47,7 +47,7 @@ API keys carry granular permission scopes (`ALL_SCOPES`). Session tokens from `P
 represent the logged-in seller and implicitly hold all scopes.
 When minting an API key via `POST /api-keys`, omitting `scopes` assigns `DEFAULT_SCOPES`
 (`links:read`, `links:write`, `webhooks:manage`, `invoices:read`, `invoices:write`).
-Sensitive capabilities (`offramp:initiate`, `refunds:initiate`, `api-keys:manage`) are opt-in and must be explicitly requested.
+Sensitive capabilities (`offramp:initiate`, `refunds:initiate`, `protected:manage`, `api-keys:manage`) are opt-in and must be explicitly requested.
 Privilege escalation is prevented: an API key can only mint keys whose scopes are a subset of its own.
 
 | Scope | What it allows | Required by routes | Default? |
@@ -60,6 +60,7 @@ Privilege escalation is prevented: an API key can only mint keys whose scopes ar
 | `api-keys:manage` | Create, list, and revoke API keys | `POST /api-keys`<br>`GET /api-keys`<br>`DELETE /api-keys/:id` | No (opt-in) |
 | `offramp:initiate` | Initiate off-ramp cash-out, submit transfers, manage KYC, and anchor sessions | `POST /links/:id/cash-out`<br>`GET /links/:id/cash-out/transfer`<br>`POST /links/:id/cash-out/transfer-sent`<br>every `/seller/kyc` route (`GET`/`PUT /seller/kyc`, `PUT /seller/kyc/files`, `/seller/kyc/disclosures`, `/seller/kyc/consent`, `/seller/kyc/prefill-consent`; the consent, prefill-consent, disclosure and file routes are additionally session-only)<br>`GET /seller/anchor-auth`<br>`POST /seller/anchor-auth/challenge`<br>`POST /seller/anchor-auth`<br>`DELETE /seller/anchor-auth` | No (opt-in) |
 | `refunds:initiate` | Read a link's payments and refunds, check where a refund would go, prepare it for the seller's wallet to sign, and submit the signed transaction | `GET /links/:id/payments`<br>`GET /links/:id/refunds`<br>`GET /links/:id/refunds/preflight`<br>`POST /links/:id/refunds`<br>`POST /links/:id/refunds/:refundId/submit` | No (opt-in) |
+| `protected:manage` | Prepare accept, refund and release calls on a protected order for the seller's wallet to sign | `POST /links/:id/protected/accept`<br>`POST /links/:id/protected/refund`<br>`POST /links/:id/protected/release` | No (opt-in) |
 
 ## Conventions
 
@@ -121,6 +122,8 @@ Rate limit buckets are keyed by client IP (respecting `trustProxyHops`), or by t
   IP for `POST /anchor-callbacks/*`.
 - **Receipt limiter**: `Math.floor(RATE_LIMIT_MAX / 2)` (default 60 req / 60s) for `/r/*`.
 - **Privacy export limiter**: 5 requests per seller per hour for `/seller/profile/export`.
+- **Seller record limiter**: `RATE_LIMIT_MAX` per window per client IP for `/sellers/*`.
+- **Protected prepare limiter** (not mounted yet): `PROTECT_PREPARE_MAX_PER_LINK` (default 30) per window per payment link.
 
 Every rate-limited route attaches standard headers on every response:
 - `x-ratelimit-limit` — maximum number of allowed requests in the current window.
@@ -261,6 +264,19 @@ If `METRICS_TOKEN` isn't set, the API generates an ephemeral one at boot and
 prints it once (so the endpoint is never open by default, even locally).
 
 **401** — wrong or missing token: `unauthorized`
+
+**Protected payments** (gauges are filled only while `PROTECTED_PAYMENTS_ENABLED` is on with a contract
+configured; no label carries an order id, address or contract id)
+
+| Metric | Type, labels |
+| --- | --- |
+| `protected_orders` | gauge, `state` |
+| `protected_orders_held_past_deadline` | gauge |
+| `protect_event_lag_seconds` | gauge: seconds since the watcher was last caught up |
+| `protect_rpc_latest_ledger_gap` | gauge: RPC latest ledger minus the stored cursor |
+| `protected_orders_drift` | gauge, set by the daily reconciliation |
+| `protect_events_ingested_total` | counter, `kind` |
+| `soroban_rpc_errors_total` | counter, `method` |
 
 **Counters**
 | Metric | Labels |
@@ -882,6 +898,78 @@ prepared ──> submitted ──> confirmed
    - `missing_tx_hash`: a submitted refund with no hash to look up
 
 ---
+
+## Protected payments
+
+> **Partly implemented and off by default.** The seller record routes, order webhooks and rate limits
+> exist. No route that prepares or submits a protected payment call exists yet.
+
+Behind `PROTECTED_PAYMENTS_ENABLED` (web: `NEXT_PUBLIC_PROTECTED_PAYMENTS_ENABLED`), off by default.
+
+### Order lifecycle
+
+```
+            pay
+             |
+             v
+  +------- Held -------+-----------------+
+  |          | accept  | refund (full)   | reclaim (after accept deadline)
+  |          v         v                 v
+  |      Accepted --> Refunded       Reclaimed
+  |          |
+  |          | confirm, or release (from release_at)
+  |          v
+  |       Released
+  +-- a partial refund keeps the order Held or Accepted
+```
+
+### Who signs what
+
+| Who | Actions |
+|---|---|
+| Buyer | pay, confirm, optionally reclaim |
+| Seller | accept, refund, optionally release |
+| Quay | nothing |
+
+There is no dispute route and no arbiter in v1.
+
+The public seller record routes (`GET /sellers/:address/record` and `/record/:kind`) are described in
+their own section of this file.
+
+### Protected endpoints
+
+Off by default: every route here answers `501 protected_payments_disabled` unless
+`PROTECTED_PAYMENTS_ENABLED` is on. Quay signs nothing. A prepare route returns
+`{ preparedId, orderId, xdr, networkPassphrase, expiresAt }`; the wallet signs `xdr` and posts it to
+the one relay. No order state changes until the contract's event has been read.
+
+| Route | Who | Body |
+| --- | --- | --- |
+| `GET /protected/config` | public | returns `{ contractId, network, cap, acceptSecs, releaseSecs, audited: false }`; `503 protection_unavailable` if the contract cannot be read |
+| `POST /links/:id/protected/pay` | public | `{ buyer }` |
+| `POST /links/:id/protected/accept` | seller, `protected:manage` | `{ orderId? }` |
+| `POST /links/:id/protected/refund` | seller, `protected:manage` | `{ orderId?, amount }`, also returns `destination` |
+| `POST /links/:id/protected/release` | seller, `protected:manage` | `{ orderId? }` |
+| `POST /links/:id/protected/submit` | public | `{ preparedId, signedXdr }`, returns `202 { txHash, status: "pending" }` |
+
+To create a protected link, add `protection: { acceptSecs, releaseSecs }` to `POST /links`. The link
+must be in USDC (`422 protection_requires_usdc`), within the cap (`422 amount_above_cap`) and within
+both windows (`422 accept_window_out_of_bounds`, `422 release_window_out_of_bounds`).
+
+Link responses carry `protection` (`null` for an ordinary link): `contractId`, `cap`, `acceptSecs`,
+`releaseSecs` and `orders[]` (`orderId`, `state`, `amount`, `remaining`, `acceptDeadline`,
+`releaseAt` in epoch ms, `duplicate`, and `buyer` on seller responses only).
+
+| Status | Error | Meaning |
+| --- | --- | --- |
+| `501` | `protected_payments_disabled` | The deployment does not offer this: do not retry |
+| `409` | `already_paid`, `link_not_payable`, `link_expired`, `link_not_protected` | Nothing to prepare |
+| `409` | `not_held`, `not_accepted`, `order_closed`, `accept_deadline_passed`, `release_not_due`, `refund_exceeds_remaining` | The order's state or time does not allow it |
+| `409` | `refund_through_contract` | A classic refund of money the contract still holds |
+| `422` | `buyer_cannot_pay`, `self_payment` | The buyer's wallet cannot make this payment |
+| `400` | `invalid_xdr`, `not_the_prepared_transaction`, `order_id_required` | Submit or order selection is wrong |
+| `409` | `prepared_transaction_expired` | Prepare again |
+| `503` | `try_again_later`, `rpc_unavailable`, `protection_unavailable` | Retry |
 
 ## `GET /links/:id/payments`
 
@@ -1505,6 +1593,58 @@ that font does not cover may not be drawn. The route takes the strict rate limit
 | `501` | `invoices_disabled` | `INVOICES_ENABLED` is off | Do not retry |
 
 ---
+
+## `GET /sellers/:address/record`
+
+Public, any origin, and only when `PROTECTED_PAYMENTS_ENABLED` is on. Counts of
+the seller's protected orders on the configured contract, each backed by
+transactions: `counts` (`paid`, `accepted`, `refunded`, `reclaimed`,
+`released`), `firstSeenAt`, `lastSeenAt`, the latest 10 per kind under `recent`,
+`audited: false`, and `method`, which says what is counted. A bad address is
+`400 invalid_address`; an unknown seller gets zeros.
+
+`GET /sellers/:address/record/:kind?before=<eventId>&limit=50` pages through
+every transaction behind one count, newest first (`limit` at most 100).
+
+Per-IP rate limit in its own bucket; responses are cacheable for 15 seconds.
+
+## Protected-order webhooks
+
+Sent only when `PROTECTED_PAYMENTS_ENABLED` is on, and only for orders that
+match one of the seller's links.
+
+| Event | When |
+| --- | --- |
+| `order.held` | The buyer's payment is held by the contract. `duplicate: true` marks a second payment of the same link, which the seller should refund |
+| `order.accepted` | The seller accepted |
+| `order.refunded` | Each refund, partial or full. `refundAmount` is that refund |
+| `order.reclaimed` | The buyer took the money back after the accept deadline |
+| `order.released` | The money reached the seller. `releasedBy` is `buyer` or `window` |
+| `order.accept_deadline_near` | A held order is close to its accept deadline (`PROTECT_ACCEPT_WARNING_SECS`, at most half the window). `secondsLeft` says how long is left |
+
+```json
+{
+  "event": "order.refunded",
+  "data": {
+    "linkId": "lnk_...",
+    "reference": "pl_...",
+    "orderId": "64 hex characters",
+    "contractId": "C...",
+    "state": "accepted",
+    "amount": "10",
+    "remaining": "8",
+    "asset": { "code": "USDC", "issuer": "G..." },
+    "buyer": "G...",
+    "txHash": "...",
+    "ledgerClosedAt": "2026-12-23T12:00:00.000Z",
+    "acceptDeadline": "2026-12-23T13:00:00.000Z",
+    "releaseAt": "2026-12-24T12:00:00.000Z",
+    "refundAmount": "2"
+  },
+  "id": "lnk_...",
+  "sentAt": "2026-12-23T12:00:05.000Z"
+}
+```
 
 ## Cash-out (off-ramp) flow
 
