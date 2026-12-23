@@ -6,6 +6,19 @@ import { bootstrap, createDb, type DB } from "../src/db/client";
 import { DrizzleOffRampStateRepository } from "../src/repos/index";
 import * as schema from "../src/db/schema";
 
+/** Every real database has `links`: it is the oldest table, and migrations alter it. */
+async function upgrade(client: ReturnType<typeof createClient>) {
+  await client.execute(`CREATE TABLE IF NOT EXISTS links (
+    id TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE, seller_id TEXT NOT NULL,
+    destination TEXT NOT NULL, title TEXT NOT NULL, amount TEXT NOT NULL,
+    asset_code TEXT NOT NULL, asset_issuer TEXT, status TEXT NOT NULL,
+    tx_hash TEXT, payer TEXT, paid_amount TEXT,
+    offramp_job_id TEXT, offramp_target_currency TEXT, offramp_status TEXT,
+    expires_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  )`);
+  await bootstrap(client);
+}
+
 async function makeDb(): Promise<DB> {
   const { db, client } = createDb(":memory:");
   await bootstrap(client);
@@ -57,7 +70,7 @@ describe("DrizzleOffRampStateRepository — withdrawType persistence", () => {
       `INSERT INTO offramp_quotes (quote_id, link_id, sell_asset_code, sell_amount, buy_currency, price, expires_at, created_at)
        VALUES ('q_legacy', 'lnk_1', 'USDC', '100', 'NGN', '1650', 1800000000000, 1700000000000)`,
     );
-    await bootstrap(client);
+    await upgrade(client);
 
     const db = drizzle(client, { schema });
     const repo = new DrizzleOffRampStateRepository(db);
@@ -80,7 +93,7 @@ describe("DrizzleOffRampStateRepository — withdrawType persistence", () => {
       `INSERT INTO offramp_quotes (quote_id, link_id, sell_asset_code, sell_amount, buy_currency, price, expires_at, created_at)
        VALUES ('q1', 'lnk_1', 'USDC', '100', 'NGN', '1650', 1800000000000, 1700000000000)`,
     );
-    await bootstrap(client);
+    await upgrade(client);
 
     const cols = await client.execute(`PRAGMA table_info(offramp_quotes)`);
     const names = cols.rows.map((r) => String(r.name));
@@ -97,7 +110,7 @@ describe("DrizzleOffRampStateRepository — withdrawType persistence", () => {
         expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
       )`,
     );
-    await bootstrap(legacy);
+    await upgrade(legacy);
 
     const fresh = createClient({ url: "file::memory:" });
     await bootstrap(fresh);

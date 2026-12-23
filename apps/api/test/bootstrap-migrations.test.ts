@@ -52,6 +52,16 @@ const LEGACY_SELLERS = `CREATE TABLE sellers (
   created_at INTEGER NOT NULL
 )`;
 
+/** Every real database has `links`: it is the oldest table, and migrations alter it. */
+async function upgrade(...args: Parameters<typeof bootstrap>) {
+  const existing = await args[0].execute("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1");
+  // A fresh database must stay empty, or it would be treated as a legacy one.
+  if (existing.rows.length > 0) {
+    await args[0].execute(LEGACY_LINKS.replace("CREATE TABLE links", "CREATE TABLE IF NOT EXISTS links"));
+  }
+  await bootstrap(...args);
+}
+
 async function columnsOf(client: ReturnType<typeof createClient>, table: string): Promise<string[]> {
   const res = await client.execute(`PRAGMA table_info(${table})`);
   return res.rows.map((r) => String(r.name));
@@ -88,7 +98,7 @@ describe("bootstrap() against a pre-existing database", () => {
     await client.execute(LEGACY_LINK_PAYMENTS);
     await client.execute(LEGACY_SELLERS);
 
-    await bootstrap(client);
+    await upgrade(client);
 
     // Derived from the drizzle schema rather than hardcoded, so a column added
     // in future without a matching migration fails here instead of in prod.
@@ -105,7 +115,7 @@ describe("bootstrap() against a pre-existing database", () => {
     await client.execute(LEGACY_LINK_PAYMENTS);
     await client.execute(LEGACY_SELLERS);
 
-    await bootstrap(client);
+    await upgrade(client);
 
     const expected = getTableConfig(schema.linkPayments).columns.map((c) => c.name);
     const actual = await columnsOf(client, "link_payments");
@@ -125,7 +135,7 @@ describe("bootstrap() against a pre-existing database", () => {
       "INSERT INTO sellers (id,name,wallet,created_at) VALUES ('s1','a','GWALLET',1)",
     );
 
-    await bootstrap(client);
+    await upgrade(client);
 
     // The exact statement that was failing in production.
     await expect(
@@ -146,7 +156,7 @@ describe("bootstrap() against a pre-existing database", () => {
       "INSERT INTO sellers (id,name,wallet,created_at) VALUES ('s1','a','GWALLET',1)",
     );
 
-    await bootstrap(client);
+    await upgrade(client);
 
     const expected = getTableConfig(schema.sellers).columns.map((c) => c.name);
     const actual = await columnsOf(client, "sellers");
@@ -161,7 +171,7 @@ describe("bootstrap() against a pre-existing database", () => {
     await client.execute(LEGACY_LINK_PAYMENTS);
     await client.execute(LEGACY_SELLERS);
 
-    await bootstrap(client);
+    await upgrade(client);
 
     expect(await columnsOf(client, "sellers")).toContain("payout_fields_json");
   });
@@ -172,7 +182,7 @@ describe("bootstrap() against a pre-existing database", () => {
     await client.execute(LEGACY_LINK_PAYMENTS);
     await client.execute(LEGACY_SELLERS);
 
-    await bootstrap(client);
+    await upgrade(client);
 
     expect(await columnsOf(client, "sellers")).toContain("payout_fields_encrypted");
   });
@@ -190,7 +200,7 @@ describe("bootstrap() against a pre-existing database", () => {
          ('tx_old_2', NULL, 2000)`,
     );
 
-    await bootstrap(client);
+    await upgrade(client);
 
     const rows = await client.execute("SELECT tx_hash, operation_id, link_id, created_at FROM processed_tx ORDER BY tx_hash");
     expect(rows.rows.map((r) => String(r.tx_hash))).toEqual(["tx_old_1", "tx_old_2"]);
@@ -209,7 +219,7 @@ describe("bootstrap() against a pre-existing database", () => {
        VALUES ('pmt_1', 'lnk_a', 'tx_old_1', 'GPAYER', '10', 'USDC', 'GISSUER', 1000)`,
     );
 
-    await bootstrap(client);
+    await upgrade(client);
 
     const rows = await client.execute("SELECT id, tx_hash, operation_id, amount, ledger FROM link_payments");
     expect(rows.rows).toHaveLength(1);
@@ -231,7 +241,7 @@ describe("bootstrap() against a pre-existing database", () => {
     await client.execute(
       "INSERT INTO processed_tx (tx_hash, link_id, created_at) VALUES ('tx_settled', 'lnk_a', 1000)",
     );
-    await bootstrap(client);
+    await upgrade(client);
 
     const state = new DrizzleWatcherStateRepository(drizzle(client, { schema }));
 
@@ -245,7 +255,7 @@ describe("bootstrap() against a pre-existing database", () => {
   it("records two operations of one transaction independently after migrating", async () => {
     const client = createClient({ url: "file::memory:" });
     await client.execute(LEGACY_PROCESSED_TX);
-    await bootstrap(client);
+    await upgrade(client);
 
     const state = new DrizzleWatcherStateRepository(drizzle(client, { schema }));
     await state.markProcessed("tx_split", "op_1", "lnk_a");
@@ -266,7 +276,7 @@ describe("bootstrap() against a pre-existing database", () => {
     await client.execute(LEGACY_LINK_PAYMENTS);
     await client.execute(LEGACY_SELLERS);
 
-    await bootstrap(client);
+    await upgrade(client);
     const after1 = await columnsOf(client, "links");
     await expect(bootstrap(client)).resolves.not.toThrow();
     expect(await columnsOf(client, "links")).toEqual(after1);
@@ -281,10 +291,10 @@ describe("bootstrap() against a pre-existing database", () => {
     await legacy.execute(LEGACY_LINK_PAYMENTS);
     await legacy.execute(LEGACY_SELLERS);
     await legacy.execute(LEGACY_PROCESSED_TX);
-    await bootstrap(legacy);
+    await upgrade(legacy);
 
     const fresh = createClient({ url: "file::memory:" });
-    await bootstrap(fresh);
+    await upgrade(fresh);
 
     for (const table of ["links", "link_payments", "sellers", "processed_tx"]) {
       const a = (await columnsOf(legacy, table)).slice().sort();
@@ -322,7 +332,7 @@ describe("bootstrap() rebuilds seller_kyc keyed by (seller_id, anchor_domain)", 
 
   it("keeps every row, attributed to the configured anchor", async () => {
     const client = await legacyDb();
-    await bootstrap(client, { kycAnchorDomain: "testanchor.stellar.org" });
+    await upgrade(client, { kycAnchorDomain: "testanchor.stellar.org" });
 
     const rows = (await client.execute("SELECT * FROM seller_kyc ORDER BY seller_id")).rows;
     expect(rows.map((r) => [r.seller_id, r.anchor_domain, r.customer_id, r.fields_encrypted])).toEqual([
@@ -336,14 +346,14 @@ describe("bootstrap() rebuilds seller_kyc keyed by (seller_id, anchor_domain)", 
 
   it("marks rows 'legacy' when no anchor is configured to attribute them to", async () => {
     const client = await legacyDb();
-    await bootstrap(client);
+    await upgrade(client);
     const rows = (await client.execute("SELECT anchor_domain FROM seller_kyc")).rows;
     expect(rows.map((r) => r.anchor_domain)).toEqual(["legacy", "legacy"]);
   });
 
   it("allows one row per anchor for a seller afterwards, and only one per (seller, anchor)", async () => {
     const client = await legacyDb();
-    await bootstrap(client, { kycAnchorDomain: "a.example" });
+    await upgrade(client, { kycAnchorDomain: "a.example" });
     const insert = (domain: string) =>
       client.execute({
         sql: `INSERT INTO seller_kyc (seller_id, anchor_domain, status, required_fields, fields_encrypted, updated_at)
@@ -357,17 +367,17 @@ describe("bootstrap() rebuilds seller_kyc keyed by (seller_id, anchor_domain)", 
 
   it("is idempotent: a second bootstrap changes nothing", async () => {
     const client = await legacyDb();
-    await bootstrap(client, { kycAnchorDomain: "a.example" });
+    await upgrade(client, { kycAnchorDomain: "a.example" });
     const first = (await client.execute("SELECT * FROM seller_kyc ORDER BY seller_id")).rows.map((r) => ({ ...r }));
 
-    await bootstrap(client, { kycAnchorDomain: "other.example" });
+    await upgrade(client, { kycAnchorDomain: "other.example" });
     const second = (await client.execute("SELECT * FROM seller_kyc ORDER BY seller_id")).rows.map((r) => ({ ...r }));
     expect(second).toEqual(first);
   });
 
   it("leaves no rebuild scratch table behind", async () => {
     const client = await legacyDb();
-    await bootstrap(client, { kycAnchorDomain: "a.example" });
+    await upgrade(client, { kycAnchorDomain: "a.example" });
     const tables = (await client.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'seller_kyc%'")).rows;
     expect(tables.map((t) => t.name)).toEqual(["seller_kyc"]);
   });
@@ -390,7 +400,7 @@ describe("migration 0001 adds kyc_type to the seller_kyc key", () => {
       `INSERT INTO seller_kyc (seller_id, anchor_domain, customer_id, status, required_fields, fields_encrypted, updated_at)
        VALUES ('s1', 'a.example', 'cust_1', 'ACCEPTED', '[]', 'v1:blob', 10)`,
     );
-    await bootstrap(client);
+    await upgrade(client);
 
     const rows = (await client.execute("SELECT seller_id, anchor_domain, kyc_type, customer_id FROM seller_kyc")).rows;
     expect(rows.map((r) => [r.seller_id, r.anchor_domain, r.kyc_type, r.customer_id])).toEqual([

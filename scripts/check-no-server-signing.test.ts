@@ -53,7 +53,18 @@ describe("findForbidden", () => {
   });
 
   it("keeps a rule id for each pattern so failures name the construct", () => {
-    expect(FORBIDDEN.map((r) => r.id)).toEqual([".sign(", "Keypair.fromSecret(", "WebAuth.buildChallengeTx("]);
+    expect(FORBIDDEN.map((r) => r.id)).toEqual([
+      "authorizeEntry(",
+      "signAuthEntries(",
+      ".sign(",
+      "Keypair.fromSecret(",
+      "WebAuth.buildChallengeTx(",
+    ]);
+  });
+
+  it("catches signing a Soroban auth entry", () => {
+    expect(findForbidden("await authorizeEntry(entry, signer)")).not.toHaveLength(0);
+    expect(findForbidden("await assembled.signAuthEntries({ address })")).not.toHaveLength(0);
   });
 });
 
@@ -128,7 +139,7 @@ describe("staleAllowlist", () => {
     for (const [file, reason] of ALLOWLIST) {
       expect(reason.length, `allowlist reason for ${file}`).toBeGreaterThan(40);
     }
-    expect(SCANNED_DIRS).toEqual(["apps/api/src", "packages/offramp/src"]);
+    expect(SCANNED_DIRS).toEqual(["apps/api/src", "packages/offramp/src", "packages/stellar/src", "packages/soroban/src"]);
     expect(ROOT).toBeTruthy();
   });
 });

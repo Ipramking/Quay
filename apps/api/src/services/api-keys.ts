@@ -46,6 +46,8 @@ export const ALL_SCOPES = [
   // out of the seller's wallet, so it is not in DEFAULT_SCOPES: sessions are
   // granted every scope, an API key must opt in.
   "refunds:initiate",
+  // Accepting, refunding and releasing protected orders (4.78). Opt-in for the same reason.
+  "protected:manage",
   // Invoices (issue 4.67). Reading and writing them moves no money, so both are defaults.
   "invoices:read",
   "invoices:write",
